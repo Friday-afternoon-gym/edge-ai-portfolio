@@ -36,4 +36,37 @@ python3 hadamard_eval.py --gguf /path/to/f16.gguf --out-csv hadamard.csv
 
 校准和评测各使用 [WikiText-2 raw](https://huggingface.co/datasets/ggml-org/ci/blob/main/wikitext-2-raw-v1.zip) 对应切分开头 131,072 字节内的完整行。模型与语料需自行准备。量化和 PPL 使用 x86，ARM 仅用于设备推理对照。旋转诊断使用合成输入，部署的 GGUF 仅应用逐矩阵量化策略。
 
-ARM 运行时对照仍在采集。
+```bash
+# 在 AArch64 构建，KleidiAI 源码路径为可选第三参数。
+bash build.sh /path/to/llama.cpp /path/to/new-arm-work /path/to/kleidiai
+bash arm_bench.sh /path/to/new-arm-work/build/bin /path/to/f16.gguf /path/to/models arm-results
+```
+
+参考 [llama.cpp 量化器文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/quantize/README.md) 和 [imatrix 文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/imatrix/README.md)。
+
+
+## ARM 吞吐
+
+在 Atlas 200I DK A2 的 AArch64 CPU 上用启用 KleidiAI 的同一构建，固定 3 线程、batch 与 ubatch 均为 128，关闭 FlashAttention，KV Cache 使用 F16。每项重复 3 次，表中为 tokens/s 均值。
+
+| 模型 | PP128 | TG32 |
+|---|---:|---:|
+| F16 | 18.63 | 6.84 |
+| Q4_0 | 81.94 | 18.99 |
+| Q4_K_M | 16.67 | 10.11 |
+| IQ4_NL | 16.97 | 10.86 |
+| 策略开启 | 17.70 | 10.88 |
+
+这里 Q4_0 的吞吐最高，纯 IQ4_NL 在接近的文件大小下改善了 PPL。混合策略相较 Q4_K_M 体积更小、TG32 均值更高，PPL 略高。量化类型走不同内核，当前对照无法单独量化 KleidiAI 的贡献。[原始指标汇总](metrics.csv)
+
+## 控制类型的校准对照
+
+另外生成一份无 imatrix 的 IQ4_NL 模型，为解码层和嵌入表指定与校准方案相同的量化类型。回读检查全部 290 个张量类型和行宽一致。文件大小仅相差 224 字节，GGUF 头含校准元数据。PPL 从无校准的 18.8537 降至校准后的 18.2335。按默认 IQ4_NL 预设直接关闭校准还会改变部分张量类型，因此本对照显式锁定类型。
+
+```bash
+python3 match_types.py results/iq4_nl.gguf > same-types.txt
+llama-quantize --tensor-type-file same-types.txt /path/to/f16.gguf uncal.gguf IQ4_NL 6
+python3 match_types.py results/iq4_nl.gguf uncal.gguf
+llama-perplexity -m uncal.gguf -f wiki.test.raw -c 512 -b 512 -t 6 --chunks 16 -ngl 0
+```
+
