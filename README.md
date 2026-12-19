@@ -15,3 +15,8 @@
 - [replay.cpp](netcap-demo/replay.cpp) 可以在普通 Linux 主机上运行，只需要 libpcap 和 C++17。
 
 模型推理基准使用 ARM CPU。NPU 部分单独测试自定义算子。各目录列出了输入、版本、复现命令和实验局限。仓库不分发模型、语料或实采报文。实验扩展代码和文档在 AI 辅助下整理。
+
+## 扩展实验
+
+- [imatrix 与非对齐矩阵量化](qwen-mix/imatrix/)，比较五种量化方案并回读实际张量类型。
+- [残差加法、RMSNorm 与逐行 INT8 融合](ascend-add-rmsnorm/int8/)，比较分离启动、融合单缓冲和两槽预取。

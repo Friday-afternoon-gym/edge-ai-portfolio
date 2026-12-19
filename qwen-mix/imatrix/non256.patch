@@ -1,0 +1,63 @@
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -369,7 +369,13 @@
+ //
+ 
+ // incompatible tensor shapes are handled here - fallback to a compatible type
+-static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, const ggml_type target_type) {
++static ggml_type tensor_type_fallback(
++        quantize_state_impl & qs,
++        const ggml_tensor * t,
++        const ggml_type target_type,
++        tensor_category category = tensor_category::OTHER) {
++    const char * edge_policy_env = getenv("LLAMA_EDGE_MIXED_FALLBACK");
++    const bool edge_policy = (edge_policy_env != nullptr && edge_policy_env[0] == '1');
+     ggml_type return_type = target_type;
+ 
+     const int64_t ncols = t->ne[0];
+@@ -395,9 +401,34 @@
+             case GGML_TYPE_Q3_K:
+             case GGML_TYPE_TQ1_0:
+             case GGML_TYPE_TQ2_0:   return_type = GGML_TYPE_Q4_0;   break;
+-            case GGML_TYPE_Q4_K:    return_type = GGML_TYPE_Q5_0;   break;
++            case GGML_TYPE_Q4_K:
++                if (edge_policy && (ncols % 32 == 0)) {
++                    // GQA value bottleneck & boundary output projections retain higher precision;
++                    // bulk FFN/Q/K projections use 4.50-BPW non-linear quantile IQ4_NL (+imatrix).
++                    int blk_layer = -1;
++                    const int n_layer = (int) qs.model.hparams.n_layer();
++                    const bool has_layer = (sscanf(t->name, "blk.%d.", &blk_layer) == 1);
++                    const bool is_boundary = has_layer && n_layer > 0 &&
++                                             (blk_layer < n_layer / 8 || blk_layer >= 7 * n_layer / 8);
++                    if (category_is_attn_v(category)) {
++                        return_type = (qs.model.hparams.n_gqa() >= 4) ? GGML_TYPE_Q8_0 : GGML_TYPE_Q5_1;
++                    } else if (category == tensor_category::ATTENTION_OUTPUT && is_boundary) {
++                        return_type = GGML_TYPE_Q5_1;
++                    } else {
++                        return_type = GGML_TYPE_IQ4_NL;
++                    }
++                } else {
++                    return_type = GGML_TYPE_Q5_0;
++                }
++                break;
+             case GGML_TYPE_Q5_K:    return_type = GGML_TYPE_Q5_1;   break;
+-            case GGML_TYPE_Q6_K:    return_type = GGML_TYPE_Q8_0;   break;
++            case GGML_TYPE_Q6_K:
++                if (edge_policy && (ncols % 32 == 0) && !category_is_attn_v(category)) {
++                    return_type = GGML_TYPE_Q5_1;
++                } else {
++                    return_type = GGML_TYPE_Q8_0;
++                }
++                break;
+             default:
+                 if (qk_k <= 32) {
+                     // the target is already a 32-block type, so there is no smaller block to demote to
+@@ -732,7 +763,7 @@
+         }
+ 
+         // incompatible tensor shapes are handled here - fallback to a compatible type
+-        new_type = tensor_type_fallback(qs, tensor, new_type);
++        new_type = tensor_type_fallback(qs, tensor, new_type, tm.category);
+     }
+ 
+     return new_type;
