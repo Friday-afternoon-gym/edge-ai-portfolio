@@ -1,5 +1,7 @@
 # 残差 Add + RMSNorm + INT8 动态量化
 
+> **后续升级（简历主线）**：纯 Vector `Brcb` 广播、单二进制运行时动态分块、DaVinci Cube `INT8` 矩阵乘 + Vector scale 回乘与 `msprof` 硬件周期拆解见 **[../w8a8/](../w8a8/)**。
+
 基于 [Add + RMSNorm 基线](../README.md)扩展量化前处理。三条路径都输出 FP16 残差、逐元素 INT8 激活和每行 scale。INT8 GEMM 需要独立集成验证。
 
 ## 数据流与对照
