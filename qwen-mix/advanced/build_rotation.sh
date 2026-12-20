@@ -22,8 +22,14 @@ for name in ("src/llama-graph.h","src/llama-graph.cpp","src/models/qwen2.cpp","e
     normalized=old.replace(b"\r\n",b"\n")
     if normalized!=old:p.write_bytes(normalized)
 PY
-git apply --check "$here/ffn-h32.patch" "$here/../imatrix/lookup-limit.patch"
-git apply "$here/ffn-h32.patch" "$here/../imatrix/lookup-limit.patch"
+for patch in "$here/ffn-h32.patch" "$here/../imatrix/lookup-limit.patch";do
+  tr -d '\r' <"$patch" | git apply --check -
+  tr -d '\r' <"$patch" | git apply -
+done
+if [ "${EDGE_TTFT_PROBE:-0}" = 1 ];then
+  tr -d '\r' <"$here/ttft-probe.patch" | git apply --check -
+  tr -d '\r' <"$here/ttft-probe.patch" | git apply -
+fi
 opts=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON
       -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_OPENSSL=OFF)
 if [ -n "$kai" ];then opts+=(-DGGML_CPU_KLEIDIAI=ON "-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI=$kai");fi

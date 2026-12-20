@@ -1,0 +1,13 @@
+--- a/examples/lookup/lookup.cpp
++++ b/examples/lookup/lookup.cpp
+@@ -132,6 +132,10 @@
+             // sample from the target model
+             llama_token id = common_sampler_sample(smpl, ctx, i_dft);
+ 
++            if (n_predict == 0) {
++                std::fprintf(stderr, "TTFT prompt_tokens=%d prefill_to_sample_us=%lld\n", n_input,
++                             (long long)(ggml_time_us()-t_enc_start));
++            }
+             common_sampler_accept(smpl, id, true);
+ 
+             const std::string token_str = common_token_to_piece(ctx, id);

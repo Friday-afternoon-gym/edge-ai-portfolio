@@ -1,0 +1,5 @@
+actual_prompt_tokens,configuration,key_type,value_type,prefill_to_first_sample_us
+508,f16,f16,f16,5744658
+508,k8v4,q8_0,q4_0,8965118
+4092,f16,f16,f16,96648524
+4092,k8v4,q8_0,q4_0,305706437

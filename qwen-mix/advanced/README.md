@@ -48,5 +48,20 @@ bash lookup_retest.sh /path/to/patched-llama-lookup f16.gguf mixed.gguf lookup-r
 python3 plot_pareto.py pareto_metrics.csv quantization-tradeoffs.png
 ```
 
-实测基于 llama.cpp 0.4.1-dev 的本地基线快照，量化参数、语料和硬件说明见上一轮 [项目说明](../imatrix/README.md)。同一公开目录中的 Python 脚本用 NumPy 或 Matplotlib。低比特 KV 类型、设备内核和 First Token 延迟都受具体构建影响，本组基准覆盖预填充后 Decode，完整服务 TTFT 另行测量。
+实测基于 llama.cpp 0.4.1-dev 的本地基线快照，量化参数、语料和硬件说明见上一轮 [项目说明](../imatrix/README.md)。同一公开目录中的 Python 脚本用 NumPy 或 Matplotlib。低比特 KV 类型、设备内核和 First Token 延迟都受具体构建影响，本组基准覆盖预填充后 Decode。本机首 token 探针见下节。
 
+## 预填充开始至首 token
+
+同一 Q4_0 文件，固定 ARM 3 线程、ubatch=256、FlashAttention 开，关闭草稿。使用合成提示与同一个 `llama-lookup` 测从预填充开始到首 token 已采样。计时排除模型加载、客户端和网络。
+
+| 实际提示 token 数 | F16 KV | K8V4 |
+|---|---:|---:|
+| 508 | 5.745 s | 8.965 s |
+| 4092 | 96.649 s | 305.706 s |
+
+每组一次。这块板的这套构建上，K8V4 的内存收益伴随更长的首 token 等待，长提示时差距更明显。不能把本表作服务并发或 TTFT 分位数推断。[首 token 记录](kv_ttft.csv) · [长上下文质量对照](kv_long_quality.csv)
+
+```bash
+EDGE_TTFT_PROBE=1 bash build_rotation.sh /path/to/llama.cpp /path/to/probe_work /path/to/kleidiai
+bash ttft_long.sh /path/to/probe_work/build/bin/llama-lookup plain-q4.gguf ttft-results
+```
