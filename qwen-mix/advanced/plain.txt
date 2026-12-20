@@ -1,0 +1,1 @@
+Explain why a bounded queue is useful when a process reads a file faster than it can parse the records. Give a concise answer with a practical example.

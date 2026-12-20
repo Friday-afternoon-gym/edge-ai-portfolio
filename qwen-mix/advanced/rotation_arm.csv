@@ -1,0 +1,5 @@
+model,test,mean_tokens_per_s,stddev
+raw,pp128,81.914863,0.11262
+raw,tg32,18.853733,0.20202
+rot,pp128,77.904471,0.111622
+rot,tg32,18.50098,0.172567

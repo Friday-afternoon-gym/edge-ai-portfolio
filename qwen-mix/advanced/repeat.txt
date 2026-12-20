@@ -1,0 +1,3 @@
+Continue the repeated labels verbatim with no explanation.
+Label pattern: temperature pressure voltage current temperature pressure voltage current temperature pressure voltage current temperature pressure voltage current temperature pressure voltage current
+Next labels: temperature pressure voltage current temperature pressure

@@ -1,0 +1,9 @@
+model,prompt,run,ubatch,exact_tokens,off_token_s,lookup_token_s
+f16,plain,1,128,1,6.969,5.285
+f16,plain,2,128,1,6.946,5.132
+f16,plain,3,128,1,6.943,5.215
+f16,repeat,1,128,1,6.974,13.072
+f16,repeat,2,128,1,6.905,13.703
+f16,repeat,3,128,1,6.944,13.905
+mix,plain,1,1,1,10.917,7.375
+mix,repeat,1,1,1,10.789,9.827

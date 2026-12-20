@@ -20,3 +20,7 @@
 
 - [imatrix 与非对齐矩阵量化](qwen-mix/imatrix/)，比较五种量化方案并回读实际张量类型。
 - [残差加法、RMSNorm 与逐行 INT8 融合](ascend-add-rmsnorm/int8/)，比较分离启动、融合单缓冲和两槽预取。
+## 继续阅读
+
+- [Qwen 端侧升级](qwen-mix/advanced/)包含配对 H32 整模、K8V4 长上下文与逐 token 验证的 Prompt Lookup。
+- [Ascend C W8A8](ascend-add-rmsnorm/w8a8/)包含纯 Vector、动态 Shape、Cube INT8 和三轮硬件周期分析。

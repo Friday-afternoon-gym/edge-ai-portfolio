@@ -46,3 +46,5 @@ done
 [上游量化器说明](https://github.com/ggml-org/llama.cpp/blob/master/tools/quantize/README.md)介绍了按张量设置类型和预算选项。本例把候选重构、字节分配和验证单独实现，方便检查目标函数与最终分配之间的关系。未实现激活感知量化或模型推理内核。
 
 [后续的 imatrix 校准与非对齐矩阵策略](imatrix/)
+
+[配对 H32、长上下文 KV Cache 和 Prompt Lookup](advanced/)

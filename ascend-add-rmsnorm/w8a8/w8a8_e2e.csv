@@ -1,0 +1,2 @@
+M,K,N,integer_diff,fp16_dequant_errors,dequant_max_abs,dequant_nrmse,w8a8_vs_fp64_nrmse,e2e_median_us,e2e_p95_us
+16,896,128,0,0,0.0034656525,0.00020599648,0.013735685,249.967,253.347
