@@ -16,16 +16,19 @@ rsync -a --exclude '/.git' --exclude '/build*' --exclude '*.gguf' "$upstream/" "
 cd "$work/llama-src"
 python3 - <<'PY'
 from pathlib import Path
-p=Path("src/llama-quant.cpp")
-original=p.read_bytes()
-if b"\r\n" in original:
-    p.write_bytes(original.replace(b"\r\n",b"\n"))
+for name in ("src/llama-quant.cpp", "examples/lookup/lookup.cpp"):
+    p=Path(name)
+    original=p.read_bytes()
+    if b"\r\n" in original:
+        p.write_bytes(original.replace(b"\r\n",b"\n"))
 PY
 git apply --check "$here/non256.patch"
 git apply "$here/non256.patch"
 flags=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON
        -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF)
 if [ "$(uname -m)" = aarch64 ]; then
+  git apply --check "$here/lookup-limit.patch"
+  git apply "$here/lookup-limit.patch"
   flags+=(-DLLAMA_BUILD_EXAMPLES=ON)
   if [ "$#" -eq 3 ]; then
     flags+=(-DGGML_CPU_KLEIDIAI=ON "-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI=${kai}")
@@ -39,4 +42,3 @@ else
 fi
 cmake -S "$work/llama-src" -B "$work/build" "${flags[@]}"
 cmake --build "$work/build" --target "${targets[@]}" -j "$jobs"
-

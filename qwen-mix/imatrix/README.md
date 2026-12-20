@@ -70,3 +70,37 @@ python3 match_types.py results/iq4_nl.gguf uncal.gguf
 llama-perplexity -m uncal.gguf -f wiki.test.raw -c 512 -b 512 -t 6 --chunks 16 -ngl 0
 ```
 
+
+## KV Cache
+
+固定混合精度模型，预填充 512 token 后测 TG32，用相同 batch 和 3 线程，每项重复 3 次。先固定 F16 缓存对比 FlashAttention 开关，再固定开启对比缓存类型。
+
+| FlashAttention | 缓存类型 | TG32，tokens/s | 512 token 的逻辑 KV 数据量 |
+|---|---|---:|---:|
+| 关 | F16 | 9.868 | 6.000 MiB |
+| 开 | F16 | 9.772 | 6.000 MiB |
+| 开 | Q8_0 | 10.002 | 3.188 MiB |
+| 开 | Q4_0 | 9.183 | 1.688 MiB |
+
+逻辑字节数按 24 层、2 个 KV 头、每头 64 维和块大小计算。该值只计有效的数据负载。框架补齐、工作区、峰值内存和长上下文质量另需实测。[KV 对照数据](kv.csv)
+
+```bash
+python3 kv_summary.py arm-results
+```
+
+## Prompt Lookup
+
+初测发现原版工具可能在设定的生成上限之后继续接收草稿，导致两组实际生成数不同。[边界修正补丁](lookup-limit.patch)检查贪心生成的长度和 EOS，并支持导出 token ID。修正后，同一份混合精度权重、同一条提示词、温度 0、同一个二进制，每组各生成 48 个 token。用关闭草稿的同一个工具作为对照。
+
+| 提示词 | 三次复测首次出现差异的 token | 接收草稿 |
+|---|---:|---:|
+| 重复模式 | 第 19 个 | 41/45 |
+| 普通问答 | 第 5 个 | 22/66 |
+
+两种提示词均出现 token 序列差异，而且普通问答中使用草稿的吞吐低于对照。原始速度用于诊断，等价推理加速未通过验收。要定位分歧，可在首次不一致位置比较单 token 路径与批量验证路径的 logits、位置和 KV 状态。[复测汇总](lookup.csv)
+
+```bash
+# AArch64 上重新使用 build.sh，lookup 可执行文件会包含边界修正。
+bash lookup.sh /path/to/new-arm-work/build/bin /path/to/models/edge_mix.gguf lookup-results
+python3 lookup_summary.py lookup-results
+```

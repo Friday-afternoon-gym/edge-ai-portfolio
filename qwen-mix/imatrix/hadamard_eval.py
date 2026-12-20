@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
-"""
-Walsh-Hadamard Orthogonal Rotation (block Hadamard / QuaRot) + Activation-Aware Non-Linear
-4-bit Quantization Evaluation on Real Qwen2.5-0.5B-Instruct GGUF Weights.
+"""Inspect fixed block Hadamard rotation and activation-weighted IQ4_NL.
 
-Demonstrates:
-1. Mathematical invariance of block-orthogonal Hadamard rotation:
-   (X H) (W H)^T = X (H H^T) W^T = X W^T, with H H^T = I.
-2. Outlier dispersion (Kurtosis & Max-to-RMS Crest Factor reduction) across 32-element
-   GGML blocks on real Qwen2.5-0.5B attention and FFN matrices.
-3. Quantitative comparison at identical 4.50 BPW (block_size = 32):
-   - Baseline 1: Legacy GGML Q4_0 (uniform symmetric grid)
-   - Baseline 2: GGML IQ4_NL (16-level non-linear quantile lookup table)
-   - Upgrade  3: Hadamard-Rotated Q4_0 (block Hadamard orthogonal outlier suppression)
-   - Upgrade  4: Hadamard-Rotated + Activation-Importance Calibrated IQ4_NL
+Uses six real F16 weight matrices and separate synthetic calibration and
+evaluation activations with a shared outlier mask. Reports linear-layer
+reconstruction error. The deployment GGUF does not apply this rotation.
 """
 
 import argparse

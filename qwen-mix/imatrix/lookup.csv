@@ -1,0 +1,7 @@
+prompt,run,first_different_token,tokens_off,tokens_lookup,off_tokens_per_s,lookup_tokens_per_s,drafted,accepted
+repeat,1,19,48,48,10.723,13.805,45,41
+repeat,2,19,48,48,2.963,11.898,45,41
+repeat,3,19,48,48,10.817,13.790,45,41
+plain,1,5,48,48,10.139,7.146,66,22
+plain,2,5,48,48,10.858,3.266,66,22
+plain,3,5,48,48,10.941,7.270,66,22

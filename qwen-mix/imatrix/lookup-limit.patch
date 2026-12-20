@@ -1,0 +1,62 @@
+--- a/examples/lookup/lookup.cpp
++++ b/examples/lookup/lookup.cpp
+@@ -2,6 +2,10 @@
+ #include "ggml.h"
+ #include "common.h"
+ #include "ngram-cache.h"
++
++#include <cstdlib>
++#include <fstream>
++#include <algorithm>
+ #include "sampling.h"
+ #include "speculative.h"
+ #include "log.h"
+@@ -161,6 +165,9 @@
+                     LOG("\033[34m%s\033[0m", token_str.c_str());
+                     fflush(stdout);
+                 }
++                if (has_eos || (params.n_predict > 0 && n_predict >= params.n_predict)) {
++                    break;
++                }
+                 continue;
+             }
+ 
+@@ -184,7 +191,7 @@
+             break;
+         }
+ 
+-        if ((params.n_predict > 0 && n_predict > params.n_predict) || has_eos) {
++        if ((params.n_predict > 0 && n_predict >= params.n_predict) || has_eos) {
+             break;
+         }
+ 
+@@ -200,7 +207,9 @@
+         GGML_ASSERT(draft[0] == inp.back());
+         const int64_t t_start_draft_us = ggml_time_us();
+ 
+-        common_ngram_cache_draft(inp, draft, n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, ngram_cache_context, ngram_cache_dynamic, ngram_cache_static);
++        const int remaining = params.n_predict > 0 ? std::max(0, params.n_predict - n_predict - 1) : n_draft;
++        const int limit = std::min(n_draft, remaining);
++        common_ngram_cache_draft(inp, draft, limit, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, ngram_cache_context, ngram_cache_dynamic, ngram_cache_static);
+ 
+         for (size_t i = 1; i < draft.size(); ++i) {
+             common_batch_add(batch_tgt, draft[i], n_past + i, { 0 }, true);
+@@ -216,6 +225,18 @@
+     }
+ 
+     auto t_dec_end = ggml_time_us();
++
++    if (const char * token_path = std::getenv("LLAMA_LOOKUP_TOKEN_IDS")) {
++        std::ofstream tokens(token_path);
++        for (size_t i = n_input; i < inp.size(); ++i) {
++            tokens << inp[i] << '\n';
++        }
++        tokens.close();
++        if (!tokens) {
++            LOG_ERR("Could not write lookup token IDs\n");
++            return 2;
++        }
++    }
+ 
+     // Update dynamic ngram cache with context ngram cache and save it to disk:
+     common_ngram_cache_merge(ngram_cache_dynamic, ngram_cache_context);

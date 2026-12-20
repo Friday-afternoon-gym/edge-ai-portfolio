@@ -1,0 +1,5 @@
+flash_attention,kv_type,depth_tokens,decode_tokens,mean_tg_token_s,stddev_tg_token_s,kv_payload_bytes_at_depth
+off,f16,512,32,9.867958,0.009208,6291456
+on,f16,512,32,9.771642,0.093292,6291456
+on,q8_0,512,32,10.001631,0.013947,3342336
+on,q4_0,512,32,9.183087,0.076667,1769472
