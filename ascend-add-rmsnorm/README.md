@@ -1,5 +1,10 @@
 # 在 Ascend 310B4 上融合残差加法与 RMSNorm
 
+> **版本导览（三阶段演进）**
+> - **当前页（阶段 1 基线）**：FP16 残差 `Add + RMSNorm` 双算子片上 UB 融合与 9 次 `msprof` 任务耗时对照
+> - **[阶段 2：残差 Add + RMSNorm + INT8 动态量化](int8/)**：三算子融合（保留残差输出 + 逐行 scale）、12 形状回归与单缓冲 vs 两槽预取对照
+> - **[阶段 3（最新 · 简历主线）：纯 Vector 动态量化与 W8A8 端到端](w8a8/)**：`Brcb` 纯向量广播、单二进制运行时动态分块（16 组回归）、DaVinci Cube `INT8×INT8→INT32` 矩阵乘 + Vector scale 回乘及硬件周期拆解
+
 [Qwen2.5-0.5B-Instruct 的配置](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)使用 896 维隐藏层。这个实验以相同行宽构造输入，另测 1024 列作为对照。任务相互独立，未接入 llama.cpp 的推理图。
 
 ## 数据流
@@ -41,8 +46,7 @@ source "$CANN_ROOT/aarch64-linux/script/set_env.sh"
 for h in 896 896p 1024; do
   for i in 1 2 3; do
     out=$(mktemp -d "$PWD/profile-$h-$i-XXXXXX")
-    "$CANN_ROOT/tools/profiler/bin/msprof" --application="$PWD/build/bench-$h" \
-      --output="$out" --task-time=on --ai-core=off
+    "$CANN_ROOT/tools/profiler/bin/msprof" --application="$PWD/build/bench-$h"       --output="$out" --task-time=on --ai-core=off
     python3 profile.py "$(find "$out" -name 'task_time*.csv' -print -quit)"
   done
 done
