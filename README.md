@@ -1,26 +1,35 @@
 # Edge AI Portfolio
 
-在 Atlas 200I DK A2 上做的两组端侧推理实验，以及一个用于说明数据采集线程与解析逻辑的离线示例。
+基于 **Atlas 200I DK A2**（4 核 ARM AArch64 CPU + Ascend 310B4 NPU，CANN `8.0.RC2.alpha001`）的两组端侧推理与自定义算子优化实验，以及一个网络采集线程与协议解析离线回归示例。
 
-| 目录 | 关注的问题 | 可核对的结果 |
+## 核心项目总览（与最新简历对应）
+
+| 项目入口 | 核心问题与实现方案 | 关键实测结果与代码证据 |
 |---|---|---|
-| [Qwen 混合精度量化](qwen-mix/) | 给定额外 12 MiB，如何选择每个权重矩阵的位宽？ | [168 个矩阵的选择](qwen-mix/allocation.csv)与 [ARM 吞吐实测](qwen-mix/arm.csv) |
-| [Ascend C 残差加法与 RMSNorm 融合](ascend-add-rmsnorm/) | 保留原有舍入点，能否减少一次中间结果写回和一次启动？ | [三种配置、九次 msprof 采集](ascend-add-rmsnorm/results.csv) |
-| [NetCap 通用离线示例](netcap-demo/) | 怎样避免把 ICMP 引用的 UDP 头重复计数？ | [合成帧回归测试](netcap-demo/test.py) |
+| **[Qwen2.5 端侧推理与低比特量化](qwen-mix/advanced/)**<br>（ARM AArch64 · `llama.cpp`） | 1. 定位隐藏维 `896` 与 K-Quant `256` 块长不匹配回退，引入 `imatrix` 校准与非对齐 `IQ4_NL` 回退补丁<br>2. 在 24 层 `FFN-down` 实现离线权重与在线计算图配对 `H32` Hadamard 正交旋转<br>3. 对比 `FlashAttention` 下对称与非对称低比特 KV Cache（`K8V4`）及长提示首 token 开销<br>4. 修正 `Prompt Lookup` 生成边界并校验逐 token ID 等价性与微批归约分歧 | • 168 个解码层张量中 **132 个**变更类型，较同校准 `Q4_K_M` 体积缩小 **7.51%**（[补丁](qwen-mix/imatrix/non256.patch) · [类型回读](qwen-mix/imatrix/tensor-types.csv)）<br>• 免校准 `Q4_0` 样本 PPL **20.66 → 19.96**，同权重文件 ARM 3 线程 `TG32` **18.50 tokens/s**（[旋转工具](qwen-mix/advanced/rotate_gguf.py) · [图补丁](qwen-mix/advanced/ffn-h32.patch) · [帕累托图](qwen-mix/advanced/quantization-tradeoffs.png)）<br>• `K8V4` 将 4096 深度 CPU KV 缓冲从 **51.00 降至 20.72 MiB**，512-token 样本 PPL **20.98**（对称 `K4V4` 为 236.14，[KV 实测](qwen-mix/advanced/kv_long_arm.csv)）<br>• F16 两类提示各 3 轮 48 token 与逐词贪心完全一致，重复模式中位吞吐 **6.94 → 13.70 tokens/s**（[对照表](qwen-mix/advanced/lookup_control.csv)） |
+| **[Ascend C 残差归一化融合与 W8A8 推理](ascend-add-rmsnorm/w8a8/)**<br>（Ascend 310B4 · Ascend C） | 1. 单核融合残差 `Add`、`RMSNorm`（FP32 归约 + 牛顿迭代）与逐 token `INT8` 动态量化，采用 `Brcb` 向量广播与向量除法，支持运行时行宽与逻辑分块<br>2. 接入 DaVinci Cube `INT8×INT8→INT32` 矩阵乘（`MatmulImpl`）与 Vector 逐行/逐列 scale 回乘<br>3. 使用 `msprof` 三轮采集设备任务耗时与硬件周期，拆解标量广播、纯向量广播与两槽预取 | • 16 组形状及非均匀分块回归中，`INT8` 输出对 CPU 参考最大相差 **1 LSB**（[融合核](ascend-add-rmsnorm/w8a8/kernel.cpp) · [数值回归](ascend-add-rmsnorm/w8a8/npu_numerical.csv)）<br>• `16×896×128` 实测 **2,048 个 `INT32` 累加值与 CPU 逐项一致**，FP16 回乘全部通过阈值，三阶段摊销中位耗时 **249.97 μs**（[Cube 与反量化核](ascend-add-rmsnorm/w8a8/cube.cpp) · [端到端记录](ascend-add-rmsnorm/w8a8/w8a8_e2e.csv)）<br>• `256×896` 下单缓冲融合快于分离三算子；纯向量版标量占比约从 **58% 降至 51%**，总周期增加约 **11%–15%**（[周期汇总](ascend-add-rmsnorm/w8a8/npu_vector.csv) · [W8A8 采集](ascend-add-rmsnorm/w8a8/w8a8_profile.csv)） |
+| **[NetCap 通用离线解析示例](netcap-demo/)**<br>（Linux C++17 · `libpcap`） | 1. 读线程拷贝报文并通过移动语义与有界条件变量队列转交解析线程，结束时排空队列<br>2. 限定外层 IPv4 直接上层协议，消除 ICMP 差错报文引用内层 UDP 头导致的重复计数 | • 覆盖空输入、IPv4 选项、ICMP 引用、分片、截断与非法长度的 **10,000 帧合成报文回归测试**全部通过（[离线回放源码](netcap-demo/replay.cpp) · [回归脚本](netcap-demo/test.py)） |
 
-## 阅读顺序
+## 推荐阅读顺序
 
-- 从 [check_row.py](qwen-mix/check_row.py) 检查一个真实权重行，再看 [plan.cpp](qwen-mix/plan.cpp) 如何用动态规划决定精度，最后对照同大小随机方案的困惑度和板端速度。
-- 对照 [kernel.cpp](ascend-add-rmsnorm/kernel.cpp) 的分离与融合路径，再看 [main.cpp](ascend-add-rmsnorm/main.cpp) 的数值参考和计时边界。
-- [replay.cpp](netcap-demo/replay.cpp) 可以在普通 Linux 主机上运行，只需要 libpcap 和 C++17。
+1. **项目一（Qwen2.5 量化与端侧运行时）**：先读 [qwen-mix/advanced/](qwen-mix/advanced/) 查看配对 `H32` 图补丁、`K8V4` 长上下文实测与 `Prompt Lookup` 等价对照；再看 [qwen-mix/imatrix/](qwen-mix/imatrix/) 的校准与非 256 对齐回退补丁；底层 `Q4_0` 块格式手算核对与固定预算动态规划基线见 [qwen-mix/](qwen-mix/)。
+2. **项目二（Ascend C 算子融合与 W8A8 链路）**：先读 [ascend-add-rmsnorm/w8a8/](ascend-add-rmsnorm/w8a8/) 查看纯 Vector 融合核、DaVinci Cube `INT8` 矩阵乘及 `msprof` 硬件周期拆解；单缓冲与双缓冲三算子对比见 [ascend-add-rmsnorm/int8/](ascend-add-rmsnorm/int8/)；最初的双算子融合基线见 [ascend-add-rmsnorm/](ascend-add-rmsnorm/)。
+3. **项目三（NetCap 离线回放示例）**：直接阅读 [netcap-demo/replay.cpp](netcap-demo/replay.cpp) 与 [netcap-demo/test.py](netcap-demo/test.py)，只需普通 Linux 环境、`g++` 与 `libpcap` 即可复现。
 
-模型推理基准使用 ARM CPU。NPU 部分单独测试自定义算子。各目录列出了输入、版本、复现命令和实验局限。仓库不分发模型、语料或实采报文。实验扩展代码和文档在 AI 辅助下整理。
+## 目录结构与演进脉络
 
-## 扩展实验
+```text
+edge-ai-portfolio/
+├── qwen-mix/                  # 阶段 1：Q4_0 逐字节核对 + 12 MiB 预算动态规划混合精度基线
+│   ├── imatrix/               # 阶段 2：imatrix 激活校准 + 非 256 对齐矩阵 IQ4_NL 回退补丁
+│   └── advanced/              # 阶段 3：24 层 FFN-down 配对 H32 + 非对称 K8V4 缓存 + Prompt Lookup 等价核验
+├── ascend-add-rmsnorm/        # 阶段 1：Ascend C 残差 Add + RMSNorm 双算子融合与 9 次 msprof 基线
+│   ├── int8/                  # 阶段 2：Add + RMSNorm + 逐 token INT8 动态量化三算子融合（单缓冲 vs 两槽预取）
+│   └── w8a8/                  # 阶段 3：纯 Vector Brcb 动态分块 + DaVinci Cube INT8 矩阵乘 + Vector scale 回乘
+└── netcap-demo/               # 通用双线程离线 PCAP 解析与 ICMP 内嵌头部去重回归示例
+```
 
-- [imatrix 与非对齐矩阵量化](qwen-mix/imatrix/)，比较五种量化方案并回读实际张量类型。
-- [残差加法、RMSNorm 与逐行 INT8 融合](ascend-add-rmsnorm/int8/)，比较分离启动、融合单缓冲和两槽预取。
-## 继续阅读
+## 测量边界与仓库约定
 
-- [Qwen 端侧升级](qwen-mix/advanced/)包含配对 H32 整模、K8V4 长上下文与逐 token 验证的 Prompt Lookup。
-- [Ascend C W8A8](ascend-add-rmsnorm/w8a8/)包含纯 Vector、动态 Shape、Cube INT8 和三轮硬件周期分析。
+- **硬件分工与口径**：Qwen2.5 量化与 PPL 在 x86-64 Linux（WikiText-2 固定切分）复核，端侧吞吐与内存在 Atlas 200I DK A2 的 ARM CPU（启用 KleidiAI）实测；昇腾 NPU 部分专门针对自定义 Ascend C 算子与 W8A8 微基准进行数值回归和 `msprof` 设备侧剖析，未夸大为整模 NPU 端到端服务加速。
+- **数据与安全边界**：各目录均提供完整源码、补丁、汇总 CSV 与复现脚本；仓库不分发模型权重（`.gguf`）、原始校准语料或真实网络抓包文件。实验扩展代码与文档在 AI 辅助下整理并在真机复核。
