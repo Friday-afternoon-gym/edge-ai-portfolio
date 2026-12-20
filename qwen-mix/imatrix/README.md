@@ -1,5 +1,7 @@
 # imatrix 校准与非对齐矩阵量化
 
+> **后续升级（简历主线）**：配对 `H32` 计算图旋转（免校准 `Q4_0` PPL `20.66 → 19.96`）、4096 深度非对称 `K8V4` KV Cache 与 `Prompt Lookup` 逐 token 等价核验见 **[../advanced/](../advanced/)**。
+
 这个实验扩展了 [文件预算下的逐矩阵分配](../README.md)。沿用 Qwen2.5-0.5B-Instruct 的 F16 GGUF，增加 imatrix 校准和针对非 256 对齐矩阵的量化器回退策略。
 
 ## 设计
