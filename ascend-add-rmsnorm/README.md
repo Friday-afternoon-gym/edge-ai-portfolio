@@ -3,7 +3,7 @@
 > **版本导览（三阶段演进）**
 > - **当前页（阶段 1 基线）**：FP16 残差 `Add + RMSNorm` 双算子片上 UB 融合与 9 次 `msprof` 任务耗时对照
 > - **[阶段 2：残差 Add + RMSNorm + INT8 动态量化](int8/)**：三算子融合（保留残差输出 + 逐行 scale）、12 形状回归与单缓冲 vs 两槽预取对照
-> - **[阶段 3（最新 · 简历主线）：纯 Vector 动态量化与 W8A8 端到端](w8a8/)**：`Brcb` 纯向量广播、单二进制运行时动态分块（16 组回归）、DaVinci Cube `INT8×INT8→INT32` 矩阵乘 + Vector scale 回乘及硬件周期拆解
+> - **[阶段 3：昇腾 W8A8 算子与运行时](w8a8/)**：在线 `TilingCache`、UB 常驻双尺度回乘、实测形状路由，以及 Qwen2.5 第 0 层真实权重的整数累加回归。
 
 [Qwen2.5-0.5B-Instruct 的配置](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)使用 896 维隐藏层。这个实验以相同行宽构造输入，另测 1024 列作为对照。任务相互独立，未接入 llama.cpp 的推理图。
 

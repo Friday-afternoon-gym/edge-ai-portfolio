@@ -1,50 +1,26 @@
-# Ascend C 纯 Vector 动态量化与 W8A8 端到端
+# 昇腾 NPU W8A8 算子与运行时
 
-在 Atlas 200I DK A2 / Ascend 310B4 / CANN 8.0.RC2.alpha001 上把 [融合预处理](../int8/) 接入设备端整数矩阵乘与反量化。测试使用合成输入和权重，对应目标形状为 16×896 乘 896×128。板端与 CPU 回归都包含 FP16 残差舍入、FP32 归约、逐 token A8 和逐输出列 W8 scale。
+本项目在 Atlas 200I DK A2 / Ascend 310B4 / CANN 8.0.RC2.alpha001 上验证一条 W8A8 投影链路。验证包括 Qwen2.5-0.5B 的四类线性层形状、首层线性权重和同平台 FP16 基线。
 
-```text
-x + residual → RMSNorm → INT8 A、逐 token scale
-                   A8 × W8 → Cube INT32
-        INT32 × 行 scale × 列 scale → Vector FP16
-```
+## 工程实现
 
-## 纯 Vector 和运行时分块
+- [在线 TilingCache](src/tiling_cache.cpp)按数据类型和 `(M,N,K)` 缓存 CANN 生成的 Cube tiling，首次上传至设备 GM，后续复用设备地址。形状对照基准记录 [32 个计划、17,920 次命中、32 次冷未命中](results/tiling_cache.csv)。动态库与设备核由 [CMake](CMakeLists.txt) 构建。
+- [Ascend C kernel](kernels/w8a8_kernels.cpp)将残差加法、FP32 RMSNorm 和逐行 INT8 动态量化融合，接入 Cube 整数矩阵乘与 Vector 回乘。尾核将行、列 scale 搬入 UB，再按整行搬运累加值和输出，减少内层搬运与队列操作。
+- [端到端基准](benchmarks/w8a8_runtime_bench.cpp)在同一平台与流上对照 FP16 Add → RMSNorm → FP16 Cube 与 W8A8 链路。310B4 的这组测量采用单核配置。旧版 [16 组动态分块回归](npu_numerical.csv)与[向量广播实测](npu_vector.csv)留作前处理对照。
 
-RMSNorm 的归约结果和动态量化的行最大值通过 Brcb 等向量操作广播与复用，向量版的数据通路无需由标量读取归约结果。通过新版本 host 校验逐一比对 5 种模式。单个二进制使用运行时行数、行宽和逻辑块数。验证 16 个形状或分块配置，包括 896、1024、1536 宽和非整齐分块。残差位一致，INT8 输出距 CPU 参考和分离版最多 1 LSB。[全量数值回归](npu_numerical.csv)
+## 测量
 
-在 256×896 下独立采集 3 次，每路 220 次，去掉各自头 20 次。各轮周期中位数分别落在以下区间，单位是设备 CSV 给出的 `total_cycles`。
-
-| 预处理路径 | 任务中位数区间（μs） | 周期中位数区间 | 标量占比中位数区间 |
-|---|---:|---:|---:|
-| 融合，标量广播 | 1329.8–1347.3 | 660553–669386 | 57.8%–58.2% |
-| 融合，纯 Vector 广播 | 1493.8–1526.8 | 742530–759038 | 50.8%–51.9% |
-| 纯 Vector 加两槽预取 | 1563.1–1580.8 | 777216–786043 | 62.9%–63.2% |
-
-纯 Vector 版的标量占比降低，周期增加约 11%–15%。两槽预取也没有降低该组的总周期。芯片上的实际吞吐仍需单独测量。“纯 Vector”这里描述数据变换通路，循环与调度等标量指令仍然存在。[周期汇总](npu_vector.csv)
-
-## Cube INT8 与反量化
-
-当前固件的 `aclnnQuantMatmulV4` 入口存在，但板端缺少相应 310B 内核配置，连续和跨步 scale 都在 workspace 查询失败。最终用 SDK tiling 与自定义 Cube INT8×INT8→INT32 连通主路径。融合、Cube 和 Vector scale 是同一条流上的三次启动。整个微基准：
-
-- **2048 个 INT32 输出与 CPU 逐元素一致**。
-- FP16 回乘在绝对与相对阈值下 **0 项失败**，反量化对相同量化整数参考的 NRMSE 为 0.0206%。相对于使用未做 A8 的高精度激活乘同一组 W8 重建权重，NRMSE 为 1.3736%。
-- Host 按每轮 30 次和一次同步、40 轮计量，预热后中位 **249.967 μs**，P95 **253.347 μs**。三次额外 msprof 独立采集中的任务耗时和周期开销见下表。Host 与设备任务指标的采集口径不同，性能归因以同组对照为准。缺同口径 FP16 投影基线，因此以下只报告用时和周期。
-
-| 阶段 | 三轮的任务中位数范围（μs） | 三轮周期中位数范围 |
-|---|---:|---:|
-| Fused A8 | 150.52–183.57 | 70945–87467 |
-| Cube INT8 | 12.69–12.90 | 5642–5745 |
-| Vector scale | 81.98–82.40 | 32558–32758 |
-| 每次三阶段设备任务和 | 251.03–284.87 | 112067–128978 |
-
-[端到端回归](w8a8_e2e.csv) · [三次独立采集汇总](w8a8_profile.csv)
+- [16 组时延矩阵](results/fp16_vs_w8a8_qwen_shapes.csv)使用四类真实投影形状和四档 M，输入及权重由基准生成。M=16 时 FFN gate/up 形状 **593.275 → 430.363 μs**，FFN down **761.558 → 614.195 μs**，分别为 **1.38×** 和 **1.24×**，W8 权重含 scale 占用约减半。其余形状以表中结果为准。
+- [形状路由复测](results/shape_routes.csv)在每个形状完成数值校验后比较两路延迟，W8A8 至少低 5% 才采用。16 组中有 3 组选择 W8A8，重放所选实现与其参考输出逐项一致。两组 M=16 FFN 复测分别为 **594.893 → 450.857 μs** 和 **746.570 → 623.840 μs**。
+- [三轮 msprof](results/msprof_ffn_summary.csv)在 `256×896×4864` 下测得优化后的回乘约 **483–499 μs**。该形状的 W8A8 三任务之和约 **2.54 ms**，FP16 约 **1.81–1.83 ms**。这组数据显示 Cube INT8 更快，整条链路仍受前处理和回乘影响。
+- [真实权重校验](results/real_qwen_layer_accuracy.csv)用首层四个真实线性权重和合成激活，FFN-down 使用合成单位 gamma。CPU 以相同 INT8 输入和权重校验 **434,176 个累加值，差异为 0**。最终输出与高精度参考的余弦相似度为 **0.999189–0.999861**。此组 M=64 佳值接近 FP16 耗时，速度结果与 M=16 形状扫描分别报告。
 
 ## 复现
 
+在已安装 CANN 的 AArch64 Linux 板端运行，使用含 NumPy 的 Python 和新的输出目录。使用 `EDGE_TIMING_LOCK` 可以与同板其他基准共用互斥锁。
+
 ```bash
-bash reproduce.sh
-bash profile.sh
+bash run_v2_pipeline.sh /path/to/qwen2.5-0.5b-instruct-f16.gguf /path/to/new-run
 ```
 
-CANN 必须适配板端驱动，需要 ccec、tiling 库、g++ 和 msprof。脚本根据本机 SDK 生成 tiling，使用同一设备编译单元避免重复 tiling 符号。项目以合成场景检验实验算子，完整 LLM 路径集成和面向其它芯片的分块选择仍可继续研究。
-
+构建验证程序、从本地 GGUF 导出测试张量以及采集三轮 msprof 的日志和 CSV 都写入指定运行目录。指标描述单层算子链。
