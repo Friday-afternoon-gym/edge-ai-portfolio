@@ -1,0 +1,10 @@
+workload,mode,gen_tokens,exact_token_match,median_tps,speedup_vs_base,tpot_p50_ms,tpot_p95_ms,drafted,accepted,accept_rate_pct,forward_steps
+structured_json_schema,baseline_no_draft,48,1,4.906,1.000,171.123,289.203,0,0,0.00,47
+structured_json_schema,fixed_lookup_d8,48,1,10.501,2.141,90.877,97.826,40,40,100.00,7
+structured_json_schema,adaptive_gated_d8,48,1,10.337,2.107,91.850,98.235,40,40,100.00,7
+rag_code_extraction,baseline_no_draft,48,1,4.821,1.000,166.662,315.001,0,0,0.00,47
+rag_code_extraction,fixed_lookup_d8,48,1,10.381,2.153,92.619,108.003,41,41,100.00,6
+rag_code_extraction,adaptive_gated_d8,48,1,10.593,2.197,89.061,97.978,41,41,100.00,6
+open_domain_free_qa,baseline_no_draft,48,1,4.924,1.000,155.982,287.105,0,0,0.00,47
+open_domain_free_qa,fixed_lookup_d8,48,1,4.797,0.974,161.121,382.136,34,12,35.29,35
+open_domain_free_qa,adaptive_gated_d8,48,1,5.217,1.059,151.271,303.606,24,12,50.00,35

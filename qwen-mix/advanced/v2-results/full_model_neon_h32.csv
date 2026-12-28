@@ -1,0 +1,4 @@
+variant,pp128_tps,pp128_std,tg32_tps,tg32_std
+raw_q4_0_kleidiai,63.656,0.488,13.441,0.811
+rot_q4_0_scalar_h32,58.901,1.919,12.890,0.453
+rot_q4_0_neon_h32,62.307,0.750,12.907,0.517

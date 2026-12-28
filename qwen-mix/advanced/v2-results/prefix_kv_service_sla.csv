@@ -1,0 +1,4 @@
+config,prefix_tokens,avg_query_tokens,exact_vs_cold_f16kv,ttft_median_ms,ttft_p95_ms,tpot_p50_ms,tpot_p95_ms,tpot_p99_ms,decode_median_tps,curr_rss_mib
+cold_reprefill_f16kv,419,20.2,5/5,6600.98,6740.82,59.52,204.53,235.72,11.869,773.80
+prefix_kv_reuse_f16kv,419,20.2,5/5,510.99,607.51,59.71,209.45,277.39,11.261,777.73
+prefix_kv_reuse_k8v4,419,20.2,0/5,675.69,808.30,67.27,226.34,260.88,10.300,749.21

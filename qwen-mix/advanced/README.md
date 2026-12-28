@@ -2,6 +2,35 @@
 
 在 Atlas 200I DK A2 验证 Qwen2.5-0.5B-Instruct 的 CPU 推理。这里的后续实验沿用 [校准与非对齐回退对照](../imatrix/) 的模型和测量口径。模型权重由使用者自行准备。
 
+## V2 端侧 C++ 运行时
+
+- [NEON H32](patches/apply_neon_h32.py)将 32 点蝶形计算放入 NEON 寄存器，可在同一个 llama.cpp 构建里用 `EDGE_H32_SCALAR=1` 切换标量实现。短序列用单任务执行 H32，减少调度开销。
+- [运行时](src/edge_llm_runtime.cpp)使用 libllama 管理模型和 KV。自适应 Prompt Lookup 按近期候选接受率调整草稿长度，主模型贪心验证并回滚未接受的缓存。Prefix KV 在同一序列保留已验证的前缀 token，后续请求只清理旧后缀，并检查 tokenizer 边界与上下文预算。
+- [请求基准](benchmarks/run_v2_qwen_benchmarks.cpp)对照固定草稿、动态草稿和禁用草稿，以及独立预填充与前缀缓存。TTFT 从预填充开始计到首 token 采样。运行时基准使用单进程、串行请求，所报延迟不含网络。
+
+### NEON 与运行时回归
+
+[H32 单测](tests/test_hadamard32_neon.cpp)测得标量与 NEON 最大绝对差为 0。4864 维单行单线程微基准为 **40.99 → 9.04 μs**。同一整模构建、同一旋转 Q4_0 文件，ARM 三线程五轮测量的 PP128 为 **58.90 → 62.31 tokens/s**，TG32 为 **12.89 → 12.91 tokens/s**。 [H32 微基准](v2-results/neon_h32_kernel.csv) · [整模三路对照](v2-results/full_model_neon_h32.csv)
+
+[运行时契约测试](tests/test_runtime_contract.cpp)覆盖重复复用、上下文预算超限、清除缓存后拒绝使用陈旧前缀，以及 tokenizer 在文本拼接处改变 token 时拒绝复用。每个运行时实例持有一个 context、复用一个共享前缀，调用者顺序使用该实例。当前负载计时从模型前向开始。
+
+- [Prefix KV 五请求对照](v2-results/prefix_kv_service_sla.csv)使用 419-token 前缀和旋转 Q4_0。F16 KV 热路径 TTFT 中位数 **6,600.98 → 510.99 ms**，五个请求与冷基线逐 token 一致。冷基线每次重算前缀，使用与热路径相同的前缀/后缀分段。早期整段预填充的对照中，两种预填充方式在五个请求里有一个出现生成分歧，因此保留同分段口径。K8V4 热路径 TTFT **675.69 ms**，其输出与冷 F16 KV 的对照单独报告。TPOT 分位数按请求计算后取中位数，RSS 为请求结束所见的最大驻留值。
+- [Prompt Lookup 三种输入](v2-results/adaptive_speculative_sla.csv)在同一 F16 模型上对照无草稿、固定草稿和自适应草稿。每种提示与模式重复三轮，每轮最多生成 48 个 token。结构化 JSON 和代码抽取中，自适应相对无草稿的 Decode 吞吐分别为 **2.11×** 和 **2.20×**。普通问答的记录可用来观察接受率下降后的退避行为。
+
+```cpp
+edge_llm::RuntimeConfig cfg;
+cfg.model_path = "h32-q4.gguf";
+edge_llm::EdgeLLMRuntime runtime(cfg);
+runtime.cache_system_prefix(system_message);
+auto result = runtime.generate(user_message, 32, true);
+```
+
+板端需有 CMake、GCC、rsync、Python 和 KleidiAI 源码。使用未打过 H32 补丁的 llama.cpp 基线及普通、配对旋转两份 Q4_0 权重：
+
+```bash
+bash run_board_qwen_v2.sh /path/to/llama.cpp f16.gguf plain-q4.gguf h32-q4.gguf /path/to/kleidiai /path/to/new-run
+```
+
 ## 把 H32 接进执行图
 
 [GGUF 工具](rotate_gguf.py)对 24 层 FFN-down 权重的输入维度做 32 元素一组的正交旋转，并写入标记。[图补丁](ffn-h32.patch)遇到标记时才会在对应投影前运行同一变换。FP32 蝶形计算使用 CPU 图节点。部署标记模型须使用这个构建，未应用补丁的推理器无法正确执行配对变换。这个实验使用固定 Hadamard。学习旋转与其它投影路径属于后续研究。
