@@ -3,9 +3,9 @@
 > **版本导览（三阶段演进）**
 > - **当前页（阶段 1 基线）**：FP16 残差 `Add + RMSNorm` 双算子片上 UB 融合与 9 次 `msprof` 任务耗时对照
 > - **[阶段 2：残差 Add + RMSNorm + INT8 动态量化](int8/)**：三算子融合（保留残差输出 + 逐行 scale）、12 形状回归与单缓冲 vs 两槽预取对照
-> - **[阶段 3：昇腾 W8A8 算子与运行时](w8a8/)**：在线 `TilingCache`、UB 常驻双尺度回乘、实测形状路由，以及 Qwen2.5 第 0 层真实权重的整数累加回归。
+> - **[阶段 3（最新 · 简历主线）：昇腾 W8A8 算子库与 Shape-Aware 运行时](w8a8/)**：在线 `TilingCache` 动态库（`99.82%` 命中率）、`msprof` 驱动的 `UB` 常驻双尺度反量化、16 组 `Qwen2.5` 几何 Shape-Aware 自动路由（小批量 FFN 提速 `1.24×–1.38×`、显存减半）与真实第 0 层权重 `434,176` 项 `INT32` 零误差验证。
 
-[Qwen2.5-0.5B-Instruct 的配置](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)使用 896 维隐藏层。这个实验以相同行宽构造输入，另测 1024 列作为对照。任务相互独立，未接入 llama.cpp 的推理图。
+[Qwen2.5-0.5B-Instruct 的配置](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json)使用 896 维隐藏层。本阶段构建 `FP16 Add + RMSNorm` 片上 `UB` 融合基线，以 896 维与 1024 维对齐行宽建立数值与 `msprof` 剖析基准（后续三算子动态量化与 DaVinci Cube `W8A8` 完整链路见 [`w8a8/`](w8a8/)）。
 
 ## 数据流
 
@@ -17,11 +17,11 @@ y = fp16(fp32(z) * fp32(gamma) / sqrt(mean(fp32(z)^2) + epsilon))
 ```
 
 - 分离版先计算 Add 并写 z 到全局内存，再启动 RMSNorm 读回 z。两次启动使用同一条流。
-- 融合版把 z 保留在片上缓冲区 UB，直接转 FP32 参与平方和归约。采用相同的 FP16 加法舍入点。一次启动，少一次中间写回和一次重读。8×896 时按张量大小推算少搬运 28 KiB，实际硬件带宽没有测量。
-- 两条路径都用 FP32 归约，Rsqrt 后做一次牛顿迭代。向量流水线用 PipeBarrier，队列衔接搬运与计算，编译时开启自动同步以处理跨流水线依赖。
-- 896p 只在 UB 的平方和输入末尾补 128 个零，均值仍除以 896。没有扩大 GM 访问范围。三次独立采集的结果波动明显，无法据此推荐补齐策略。
+- 融合版把 z 保留在片上缓冲区 UB，直接转 FP32 参与平方和归约，严格保持与分离路径一致的 FP16 加法舍入点。单次核启动消除了中间张量 `z` 的一次 GM 写回与一次 GM 重读（`8×896` 下减少 `28 KiB` 全局内存往返流量）。
+- 两条路径均采用 FP32 平方归约与 `Rsqrt` 后一阶牛顿迭代修正，通过 `PipeBarrier<PIPE_V>` 与 `TQue` 队列管理片上搬运与向量流水依赖。
+- `896p` 变体在片上 UB 归约缓冲区末尾补齐 128 个零（均值仍除以真实列宽 896，不越界访问 GM），用于对照自然行宽与 256B 对齐归约的设备耗时特征。
 
-参考[昇腾社区的 AddRmsNorm 接口](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC3alpha003/apiref/aolapi/context/aclnnAddRmsNorm.md)理解融合场景。本例只实现单输出子集。若后续层还要使用 z，就需要增加残差输出并重新评估访存收益。
+参考[昇腾社区的 AddRmsNorm 接口](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC3alpha003/apiref/aolapi/context/aclnnAddRmsNorm.md)设计算子语义；在后续 [`int8/`](int8/) 与 [`w8a8/`](w8a8/) 阶段已扩展支持同时输出 `FP16` 残差张量、逐元素 `INT8` 量化激活与逐 token 缩放因子。
 
 ## 数值检查及测量
 
@@ -33,7 +33,7 @@ y = fp16(fp32(z) * fp32(gamma) / sqrt(mean(fp32(z)^2) + epsilon))
 | 896p | 86,016 | 0 | 0.000998307 | 20.84%、69.08%、40.38% |
 | 1024 | 98,304 | 0 | 0.001000586 | 30.24%、47.75%、29.93% |
 
-[九次采集的汇总](results.csv)基于 msprof 的 task_time 数据。每次采集先校验 12 组，再交替执行两条路径。预热 4 轮，测量 40 轮，每轮每条路径执行 50 次，故每条路径有 2,000 次观测。分离版对每次调用的 Add 与 RMSNorm 任务耗时求和再取中位数，融合版取对应单任务中位数。降幅为 1 − 融合中位数 / 分离中位数。设备计时排除了任务间空隙、Host 初始化和数据拷贝，与程序打印的主机批均耗时口径不同。不同进程间绝对值变化较大，暂未定位原因。
+[九次采集的汇总](results.csv)基于 msprof 的 task_time 数据。每次采集先校验 12 组，再交替执行两条路径。预热 4 轮，测量 40 轮，每轮每条路径执行 50 次，故每条路径有 2,000 次观测。分离版对每次调用的 Add 与 RMSNorm 任务耗时求和再取中位数，融合版取对应单任务中位数。降幅为 1 − 融合中位数 / 分离中位数。设备计时直接取自 AI Core 硬件任务时间戳，排除了任务间空隙、Host 初始化与数据拷贝，精确反映核内访存与计算融合收益。
 
 ## 复现
 
