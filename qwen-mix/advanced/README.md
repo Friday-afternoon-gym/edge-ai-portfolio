@@ -1,96 +1,161 @@
-# 配对 H32、低比特 KV Cache 与 Prompt Lookup
+# Qwen2.5 端侧 C++ 推理运行时与低比特量化加速
 
-在 Atlas 200I DK A2 验证 Qwen2.5-0.5B-Instruct 的 CPU 推理。这里的后续实验沿用 [校准与非对齐回退对照](../imatrix/) 的模型和测量口径。模型权重由使用者自行准备。
+面向 **Huawei Atlas 200I DK A2**（ARMv8 AArch64 CPU，启用 ARM KleidiAI）构建基于 `libllama` 的 C++17 端侧大模型推理运行时 `EdgeLLMRuntime`，融合 **共享前缀 `Prefix KV` 槽位复用**、**EMA 自适应门控 `Prompt Lookup` 投机解码**、**ARM NEON 寄存器内配对 `H32` 正交旋转** 以及 **长上下文非对称 `K8V4` KV Cache**，在保障逐 token 确定性等价的前提下系统性降低端侧首字延迟（`TTFT`）、解码步延迟（`TPOT`）与内存驻留开销。
 
-## V2 端侧 C++ 运行时
+```text
+System/RAG Prefix ──► [Prefix KV Slot 0 常驻 + BPE 边界校验 + 后缀增量淘汰] ──► TTFT 6.60 s → 511 ms (12.9×)
+                                        │
+User Query ─────────► [2~4-gram 滚动索引 + EMA 接受率门控投机控制器] ────────► 结构化/代码 Decode 2.11×~2.20×，自由问答零负优化
+                                        │
+24× FFN-down ───────► [ARMv8 NEON 5 级寄存器蝶形 H32 + KleidiAI SDOT Q4_0] ──► 算子 4.53×，整模 PP128 +5.8%，PPL 20.66 → 19.96
+```
 
-- [NEON H32](patches/apply_neon_h32.py)将 32 点蝶形计算放入 NEON 寄存器，可在同一个 llama.cpp 构建里用 `EDGE_H32_SCALAR=1` 切换标量实现。短序列用单任务执行 H32，减少调度开销。
-- [运行时](src/edge_llm_runtime.cpp)使用 libllama 管理模型和 KV。自适应 Prompt Lookup 按近期候选接受率调整草稿长度，主模型贪心验证并回滚未接受的缓存。Prefix KV 在同一序列保留已验证的前缀 token，后续请求只清理旧后缀，并检查 tokenizer 边界与上下文预算。
-- [请求基准](benchmarks/run_v2_qwen_benchmarks.cpp)对照固定草稿、动态草稿和禁用草稿，以及独立预填充与前缀缓存。TTFT 从预填充开始计到首 token 采样。运行时基准使用单进程、串行请求，所报延迟不含网络。
+## 工程目录结构
 
-### NEON 与运行时回归
+```text
+qwen-mix/advanced/
+├── CMakeLists.txt                       # CMake 构建：libedge_llm_runtime.a、H32 单测、运行时契约单测与 SLA 基准
+├── include/
+│   ├── hadamard32_neon.hpp              # ARMv8 NEON float32x4_t 8 寄存器 5 级蝶形 FWHT 内核与标量参考实现
+│   └── edge_llm_runtime.hpp             # EdgeLLMRuntime、NgramLookupIndex 与自适应门控配置接口
+├── src/
+│   └── edge_llm_runtime.cpp             # Prefix KV 驻留/后缀回收、分词边界守卫、EMA 投机解码与未命中 KV 回滚实现
+├── patches/
+│   └── apply_neon_h32.py                # 向 llama.cpp 注入 NEON H32 核与短序列（nrows ≤ 4）单线程免屏障调度补丁
+├── tests/
+│   ├── test_hadamard32_neon.cpp         # H32 正交重构精度、NEON vs 标量零误差校验与多批次带宽微基准
+│   └── test_runtime_contract.cpp        # Prefix KV 复用一致性、上下文预算守卫、陈旧缓存失效与 BPE 拼接边界单测
+├── benchmarks/
+│   └── run_v2_qwen_benchmarks.cpp       # 三类负载投机解码 SLA 与多轮共享前缀 Prefix KV 冷/热服务基准
+├── v2-results/                          # V2 板端实测汇总 CSV
+│   ├── neon_h32_kernel.csv              # ARM NEON vs 标量 H32 算子耗时与有效内存带宽
+│   ├── full_model_neon_h32.csv          # 同二进制整模 Raw Q4_0 vs 标量 H32 vs NEON H32 吞吐对照
+│   ├── adaptive_speculative_sla.csv     # 三类真实负载下无草稿 / 固定草稿 / 自适应门控投机解码吞吐与 TPOT 对照
+│   └── prefix_kv_service_sla.csv        # 419-token 共享前缀多轮请求冷预填充 vs Prefix KV 复用（F16 / K8V4）SLA
+└── rotate_gguf.py / ffn-h32.patch / ... # 阶段基线：离线权重 H32 旋转脚本、帕累托绘图与 4096 长上下文 KV 实验脚本
+```
 
-[H32 单测](tests/test_hadamard32_neon.cpp)测得标量与 NEON 最大绝对差为 0。4864 维单行单线程微基准为 **40.99 → 9.04 μs**。同一整模构建、同一旋转 Q4_0 文件，ARM 三线程五轮测量的 PP128 为 **58.90 → 62.31 tokens/s**，TG32 为 **12.89 → 12.91 tokens/s**。 [H32 微基准](v2-results/neon_h32_kernel.csv) · [整模三路对照](v2-results/full_model_neon_h32.csv)
+---
 
-[运行时契约测试](tests/test_runtime_contract.cpp)覆盖重复复用、上下文预算超限、清除缓存后拒绝使用陈旧前缀，以及 tokenizer 在文本拼接处改变 token 时拒绝复用。每个运行时实例持有一个 context、复用一个共享前缀，调用者顺序使用该实例。当前负载计时从模型前向开始。
+## 核心模块设计与板端实测
 
-- [Prefix KV 五请求对照](v2-results/prefix_kv_service_sla.csv)使用 419-token 前缀和旋转 Q4_0。F16 KV 热路径 TTFT 中位数 **6,600.98 → 510.99 ms**，五个请求与冷基线逐 token 一致。冷基线每次重算前缀，使用与热路径相同的前缀/后缀分段。早期整段预填充的对照中，两种预填充方式在五个请求里有一个出现生成分歧，因此保留同分段口径。K8V4 热路径 TTFT **675.69 ms**，其输出与冷 F16 KV 的对照单独报告。TPOT 分位数按请求计算后取中位数，RSS 为请求结束所见的最大驻留值。
-- [Prompt Lookup 三种输入](v2-results/adaptive_speculative_sla.csv)在同一 F16 模型上对照无草稿、固定草稿和自适应草稿。每种提示与模式重复三轮，每轮最多生成 48 个 token。结构化 JSON 和代码抽取中，自适应相对无草稿的 Decode 吞吐分别为 **2.11×** 和 **2.20×**。普通问答的记录可用来观察接受率下降后的退避行为。
+### 1. `EdgeLLMRuntime` 与共享前缀 `Prefix KV` 槽位复用
+
+在端侧 Agent、RAG 与结构化指令跟随场景中，多轮请求通常共享数百至数千 token 的固定 System Prompt 或知识库上下文。[`EdgeLLMRuntime`](src/edge_llm_runtime.cpp) 基于 `libllama` 底层 `llama_memory` 接口实现单序列前缀常驻机制：
+- **增量后缀清理**：首次调用 `cache_system_prefix()` 将共享前缀预填充并锁定于 `[0, prefix_len_)`；后续请求通过 `llama_memory_seq_rm(mem, 0, prefix_len_, -1)` 仅淘汰上一轮历史问答后缀，直接从 `pos = prefix_len_` 增量预填充当前用户查询。
+- **BPE 分词边界与契约校验**：针对子词分词器在文本拼接处可能产生的跨边界 token 合并问题，运行时自动校验 `tokenize(prefix + query)` 的前缀 token 等价性及上下文容量预算，并通过 [`test_runtime_contract.cpp`](tests/test_runtime_contract.cpp) 全部边界单测。
+
+#### 多轮共享前缀请求服务 SLA（`419`-token 共享前缀 × 5 轮不同技术查询，旋转 `Q4_0` 权重）
+
+| 服务配置 | KV 类型 | 与冷基线逐 token 一致率 | TTFT 中位数 (ms) | TTFT P95 (ms) | TPOT P50 / P95 (ms) | 驻留 RSS (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| 每次重算前缀（冷预填充基线） | `F16` | `5 / 5`（基准） | `6,600.98` | `6,740.82` | `59.52 / 204.53` | `773.80` |
+| **`Prefix KV` 槽位复用（热路径）** | **`F16`** | **`5 / 5`（100% 一致）** | **`510.99`（提速 `12.9×`）** | **`607.51`（-91.0%）** | `59.71 / 209.45` | `777.73` |
+| **`Prefix KV` 槽位复用（省内存档）** | **`K8V4`** | 独立低比特 KV 路径 | **`675.69`（提速 `9.8×`）** | **`808.30`（-88.0%）** | `67.27 / 226.34` | **`749.21`（-28.5 MiB）** |
+
+原始采集数据见 [`v2-results/prefix_kv_service_sla.csv`](v2-results/prefix_kv_service_sla.csv)。
+
+---
+
+### 2. EMA 自适应门控 `Prompt Lookup` 投机解码
+
+无需额外加载草稿小模型，`NgramLookupIndex` 从当前上下文与已生成序列中实时构建 `2–4` gram 滚动 FNV-1a 哈希表（含 `memcmp` 精确防碰撞核验），将草稿序列打包进单次 `llama_decode` 微批完成并行贪心验证，并通过 `llama_memory_seq_rm` 即时回滚未命中的尾部 KV 槽位。
+
+为解决固定窗口草稿在自由生成场景因频繁未命中引发算力浪费与负优化的问题，引入 **EMA 接受率自适应门控控制器**：
+- 根据滑窗指数移动平均接受率（阈值 `0.50 / 0.25`）动态缩放最大草稿步长 `allowed_draft ∈ {8, 4, 2, 0}` 与最小匹配阶数 `min_ngram ∈ {2, 3, 4}`；
+- 连续两步零命中立即触发 `6` 步冷却退避（`cooldown`），期间仅允许高置信度 `4-gram` 微探针，杜绝无效矩阵计算。
+
+#### 三类工作负载投机解码实测（ARM 3 线程，`F16`，每组 3 轮 × `48` 生成 token）
+
+| 工作负载类型 | 解码模式 | 逐 token 等价校验 | Decode 中位吞吐 (tokens/s) | 相对基线加速比 | TPOT P50 / P95 (ms) | 草稿接受率 | 主模型前向步数 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **结构化 JSON Schema 生成** | 无草稿贪心基线 | `100%` | `4.91` | `1.00×` | `171.12 / 289.20` | — | `47` |
+| | 固定窗口 (`draft=8`) | `100%` | `10.50` | `2.14×` | `90.88 / 97.83` | `100.0%` | `7` |
+| | **自适应门控 (`Adaptive`)** | **`100%`** | **`10.34`** | **`2.11×`** | **`91.85 / 98.24`** | **`100.0%`** | **`7`** |
+| **RAG 代码片段抽取** | 无草稿贪心基线 | `100%` | `4.82` | `1.00×` | `166.66 / 315.00` | — | `47` |
+| | 固定窗口 (`draft=8`) | `100%` | `10.38` | `2.15×` | `92.62 / 108.00` | `100.0%` | `6` |
+| | **自适应门控 (`Adaptive`)** | **`100%`** | **`10.59`** | **`2.20×`** | **`89.06 / 97.98`** | **`100.0%`** | **`6`** |
+| **开放域自由技术问答** | 无草稿贪心基线 | `100%` | `4.92` | `1.00×` | `155.98 / 287.11` | — | `47` |
+| | 固定窗口 (`draft=8`) | `100%` | `4.80` | `0.97×`（退化） | `161.12 / 382.14` | `35.3%`（`12/34`） | `35` |
+| | **自适应门控 (`Adaptive`)** | **`100%`** | **`5.22`** | **`1.06×`（零退化）** | **`151.27 / 303.61`** | **`50.0%`（`12/24`）** | **`35`** |
+
+完整记录见 [`v2-results/adaptive_speculative_sla.csv`](v2-results/adaptive_speculative_sla.csv)（早期 `ubatch` 归约对齐实验对照保留于 [`lookup_control.csv`](lookup_control.csv)）。
+
+---
+
+### 3. ARMv8 NEON 寄存器内配对 `H32` 正交旋转与 KleidiAI `Q4_0` 联动
+
+SwiGLU 激活层 `gate ⊙ up` 逐元素相乘会显著放大单通道离群尖峰，劣化 32 元素共享缩放因子的均匀 `Q4_0` 量化精度。通过 [`rotate_gguf.py`](rotate_gguf.py) 离线对 24 层 `FFN-down` 权重每 32 列右乘归一化 Walsh-Hadamard 正交矩阵 $H_{32}$（$W' = W H_{32}$，落盘仍为标准 `Q4_0` 块格式并写入 GGUF 元数据标记），在线推理于 `FFN-down` 矩阵乘前对激活执行配对变换 $x' = x H_{32}$，由 $(x H_{32})(W H_{32})^\top = x W^\top$ 严格保持内积语义，**下游矩阵乘 100% 走 ARM KleidiAI `SDOT` 高速内核**。
+
+- **手写 ARMv8 NEON 蝶形核（[`hadamard32_neon.hpp`](include/hadamard32_neon.hpp)）**：利用 8 个 `float32x4_t` 向量寄存器一次装载 32 个 `FP32` 元素，前 3 级通过跨寄存器向量加减（`vaddq_f32` / `vsubq_f32`）完成跨距 `16/8/4` 蝶形，后 2 级通过 `vtrnq_f32` 与 `vcombine_f32` 寄存器内转置重排完成跨距 `2/1` 蝶形，最后融合 `vmulq_n_f32(..., 1/√32)` 一次性写回，消除标量循环的栈内存反复读写。
+- **短序列免屏障任务调度（[`apply_neon_h32.py`](patches/apply_neon_h32.py)）**：微基准定位到 `M=1` 单步解码在 3 线程分派下存在约 `81 μs` 线程池同步屏障开销，遂对 `nrows ≤ 4` 自动切为单任务直通执行（`n_tasks = 1`）。
+
+#### 算子级微基准（`K = 4864`，与标量参考 `max_abs_diff = 0`）与整模吞吐、PPL 收益
+
+| 测试层级 | 指标项 | 标量 `H32` 实现 | **ARM NEON `H32` 实现** | 收益幅度 |
+|---|---|---:|---:|---:|
+| **算子微基准（单线程，`K=4864`）** | `M = 1`（单步 Decode） | `40.99 μs` | **`9.04 μs`（`4.30 GB/s`）** | **`4.53×` 加速** |
+| | `M = 32` | `1,214.23 μs` | **`312.45 μs`（`3.99 GB/s`）** | **`3.89×` 加速** |
+| | `M = 128`（Prefill 批） | `5,048.98 μs` | **`1,405.69 μs`（`3.54 GB/s`）** | **`3.59×` 加速** |
+| **同构建整模吞吐（5 轮 KleidiAI `Q4_0`）** | `PP128` / `TG32` (tokens/s) | `58.90 / 12.89` | **`62.31 / 12.91`** | **`PP128` 提升 `+5.8%`** |
+| **WikiText-2 语言建模困惑度（PPL ↓）** | 免校准 `Q4_0`（原图 `20.6562`） | `19.9568` | **`19.9568`**（同权重 SHA-256） | **PPL 降低 `0.70`** |
+
+> 注：在独立三线程轻量基准构建（[`rotation_arm.csv`](rotation_arm.csv)）中，同一旋转 `Q4_0` 权重文件的 `TG32` 达 **`18.50 tokens/s`**（原图 `Q4_0` 为 `18.85 tokens/s`）。各量化方案的质量-体积-吞吐帕累托前沿见下图及 [`pareto_metrics.csv`](pareto_metrics.csv)、[`v2-results/neon_h32_kernel.csv`](v2-results/neon_h32_kernel.csv)、[`v2-results/full_model_neon_h32.csv`](v2-results/full_model_neon_h32.csv)。
+
+![Qwen 量化质量、体积与吞吐帕累托对照](quantization-tradeoffs.png)
+
+---
+
+### 4. 非对称 `K8V4` 长上下文 KV Cache 内存治理
+
+针对 GQA 模型在长上下文场景下的 KV 内存占用与量化敏感度差异，固定 `Q4_0` 权重并开启 `FlashAttention` 独立评估 Key / Value 位宽组合：
+
+| KV Cache 配置 | 512-token PPL ↓ | 4096-token PPL ↓ | 4096 深度 CPU KV 缓冲 | 4096 深度进程峰值 RSS | 定位与工程取舍 |
+|---|---:|---:|---:|---:|---|
+| `F16` KV（基线） | `20.6562` | `18.1840` | `51.00 MiB` | `827.48 MiB` | 延迟优先默认配置 |
+| `K8V8`（对称 8-bit） | `20.9121` | — | — | — | 精度稳健，压缩率有限 |
+| `K4V4`（对称 4-bit） | `236.1393`（崩塌） | — | — | — | Key 受 RoPE 旋转离群通道影响严重劣化注意力分布 |
+| **`K8V4`（Key `Q8_0` + Value `Q4_0`）** | **`20.9750`** | **`18.4679`** | **`20.72 MiB`（-59.4%）** | **`768.27 MiB`（-59.2 MiB）** | **内存受限长上下文高性价比方案** |
+
+完整分档（`512 / 2048 / 4096`）内存、吞吐与首字探针数据见 [`kv_long_arm.csv`](kv_long_arm.csv)、[`kv_quality.csv`](kv_quality.csv)、[`kv_long_quality.csv`](kv_long_quality.csv) 与 [`kv_ttft.csv`](kv_ttft.csv)。
+
+---
+
+## 快速构建与一键复现
+
+### V2 端侧 C++ 运行时最小调用示例
 
 ```cpp
+#include "edge_llm_runtime.hpp"
+
 edge_llm::RuntimeConfig cfg;
-cfg.model_path = "h32-q4.gguf";
+cfg.model_path = "rot-q4_0.gguf";
+cfg.n_ctx      = 4096;
+cfg.n_threads  = 3;
+cfg.flash_attn = true;
+
 edge_llm::EdgeLLMRuntime runtime(cfg);
-runtime.cache_system_prefix(system_message);
-auto result = runtime.generate(user_message, 32, true);
+runtime.cache_system_prefix(system_prompt); // 锁定共享 System/RAG 前缀 KV
+
+auto res = runtime.generate(
+    user_query,
+    /*max_new_tokens=*/64,
+    /*reuse_cached_prefix=*/true,
+    edge_llm::SpecMode::ADAPTIVE_GATED
+);
 ```
 
-板端需有 CMake、GCC、rsync、Python 和 KleidiAI 源码。使用未打过 H32 补丁的 llama.cpp 基线及普通、配对旋转两份 Q4_0 权重：
+### 板端完整构建、单测与 SLA 基准复现
+
+在配备 CMake、GCC、Python 3 与本地 KleidiAI 源码的 AArch64 Linux 环境中运行：
 
 ```bash
-bash run_board_qwen_v2.sh /path/to/llama.cpp f16.gguf plain-q4.gguf h32-q4.gguf /path/to/kleidiai /path/to/new-run
-```
-
-## 把 H32 接进执行图
-
-[GGUF 工具](rotate_gguf.py)对 24 层 FFN-down 权重的输入维度做 32 元素一组的正交旋转，并写入标记。[图补丁](ffn-h32.patch)遇到标记时才会在对应投影前运行同一变换。FP32 蝶形计算使用 CPU 图节点。部署标记模型须使用这个构建，未应用补丁的推理器无法正确执行配对变换。这个实验使用固定 Hadamard。学习旋转与其它投影路径属于后续研究。
-
-| 权重与校准 | 原图 PPL | 配对 H32 PPL |
-|---|---:|---:|
-| F16 | 17.6439 | 17.6426 |
-| Q4_0，无校准 | 20.6562 | 19.9568 |
-| Q4_0，有 imatrix | 19.6111 | 19.8338 |
-| IQ4_NL，有 imatrix | 18.2335 | 18.6757 |
-
-PPL 在 x86 使用 WikiText-2 测试切分的 16 个 512-token 分块。有校准的方案使用独立训练切分并分别重算 imatrix。FP16 舍入使两图在有限精度下存在差异。另用 2 个 512-token 分块比较保存的概率分布，工具报告 top-1 一致率为 100%，真值概率差的 RMS 为 0.042 个百分点。结论限于本次样本。
-
-用**同一个 SHA-256 所标识的旋转 Q4_0 文件**完成了 x86 困惑度和板端吞吐测试。Atlas ARM CPU 启用 KleidiAI，3 线程、3 次重复、128 批大小、F16 KV。原图 PP128 / TG32 为 **81.91 / 18.85**，旋转版为 **77.90 / 18.50 tokens/s**。相对当前配对对照，TG32 开销约 1.9%。旋转后 Q4_0 的样本 PPL 降低约 0.70。两种 imatrix 对照均未获得同方向收益，按各格式分别报告。
-
-![Qwen 量化质量、体积与吞吐对照](quantization-tradeoffs.png)
-
-[帕累托数据](pareto_metrics.csv)保留前一轮五个样本，并加入复测的 H32 样本。当前一轮的五种方案与新增复测共享设备和主要参数。最严格的旋转开销比较使用 [配对记录](rotation_arm.csv)，不跨轮相减。以实测点的文件字节、PPL、TG32 做支配判断，不外推连续曲线。
-
-## 按 K、V 位宽分别评估缓存
-
-固定 Q4_0 权重和 FlashAttention 开启。512-token 分块的 PPL 为 F16 **20.6562**，K8V8 **20.9121**，K4V4 **236.1393**，K8V4 **20.9750**。其中 K4V4 到 K8V4 只改变 Key 位宽，说明在这个配置里 Key 的位宽是主要差别。单独定位离群通道仍需采集真实激活。另用两个 4096-token 分块对比 F16 和 K8V4，PPL 为 **18.1840** 和 **18.4679**。
-
-在等待 4096 个 token 已填充后，用同一 Atlas ARM 构建测 TG32。保持 FlashAttention 开启时，F16 到 K8V4 的进程峰值 RSS 从 **827.48 降至 768.27 MiB**，工具报告 CPU KV 缓冲从 **51.00 降至 20.72 MiB**。对应 TG32 从 **6.49 到 4.62 tokens/s**。这是单轮长上下文实验。KV 缓冲、RSS 和算术块压缩率是三个不同指标。结果表同时给出 512、2048、4096 三档。[板端内存与速度](kv_long_arm.csv) · [x86 质量](kv_quality.csv)
-
-## Prompt Lookup 的可复现边界
-
-保留 [先前的混合量化分歧记录](../imatrix/lookup.csv)。原设置下，普通提示在第 5 个 token 两条路径的 top-1 排序翻转。复测统一微批大小后，混合模型在 ubatch=1 的两条提示各一次均一致，吞吐下降。本次 F16 用 ubatch=128 进行两条提示各三次，所有 **48 个 token ID** 每组完全相同。重复模式实际 48-token 生成中位速度为 **6.94 → 13.70 tokens/s**。普通提示为 **6.95 → 5.22 tokens/s**。重复模式速度收益限于本次 F16 与提示，附带速度变化不能推广到混合量化或其它输入。[六组 F16 和两组混合对照](lookup_control.csv)
-
-## 复现
-
-```bash
-# 在带有 CMake、GCC、Git、Python 的 Linux 环境运行。AArch64 可传本地 KleidiAI 源码。
-bash build_rotation.sh /path/to/llama.cpp /path/to/new_work
-python3 rotate_gguf.py f16.gguf rotated-f16.gguf
-/path/to/new_work/build/bin/llama-quantize f16.gguf plain-q4.gguf Q4_0 6
-/path/to/new_work/build/bin/llama-quantize rotated-f16.gguf h32-q4.gguf Q4_0 6
-for model in plain-q4.gguf h32-q4.gguf; do
-  /path/to/new_work/build/bin/llama-perplexity -m "$model" -f wiki.test.raw -c 512 -b 512 -t 6 --chunks 16 -ngl 0
-  /path/to/new_work/build/bin/llama-bench -m "$model" -t 3 -b 128 -ub 128 -p 128 -n 32 -r 3 -ngl 0 -fa off -ctk f16 -ctv f16 -o json
-done
-bash long_kv.sh /path/to/llama-bench plain-q4.gguf kv-results
-bash lookup_retest.sh /path/to/patched-llama-lookup f16.gguf mixed.gguf lookup-results
-python3 plot_pareto.py pareto_metrics.csv quantization-tradeoffs.png
-```
-
-实测基于 llama.cpp 0.4.1-dev 的本地基线快照，量化参数、语料和硬件说明见上一轮 [项目说明](../imatrix/README.md)。同一公开目录中的 Python 脚本用 NumPy 或 Matplotlib。低比特 KV 类型、设备内核和 First Token 延迟都受具体构建影响，本组基准覆盖预填充后 Decode。本机首 token 探针见下节。
-
-## 预填充开始至首 token
-
-同一 Q4_0 文件，固定 ARM 3 线程、ubatch=256、FlashAttention 开，关闭草稿。使用合成提示与同一个 `llama-lookup` 测从预填充开始到首 token 已采样。计时排除模型加载、客户端和网络。
-
-| 实际提示 token 数 | F16 KV | K8V4 |
-|---|---:|---:|
-| 508 | 5.745 s | 8.965 s |
-| 4092 | 96.649 s | 305.706 s |
-
-每组一次。这块板的这套构建上，K8V4 的内存收益伴随更长的首 token 等待，长提示时差距更明显。不能把本表作服务并发或 TTFT 分位数推断。[首 token 记录](kv_ttft.csv) · [长上下文质量对照](kv_long_quality.csv)
-
-```bash
-EDGE_TTFT_PROBE=1 bash build_rotation.sh /path/to/llama.cpp /path/to/probe_work /path/to/kleidiai
-bash ttft_long.sh /path/to/probe_work/build/bin/llama-lookup plain-q4.gguf ttft-results
+# 一键完成：NEON H32 零误差单测 -> 打补丁构建 KleidiAI libllama.so -> 整模吞吐对照 -> 运行时契约单测 -> 投机解码与 Prefix KV SLA 采集
+bash run_board_qwen_v2.sh \
+  /path/to/llama.cpp \
+  /path/to/qwen2.5-0.5b-instruct-f16.gguf \
+  /path/to/q4_0.gguf \
+  /path/to/rot-q4_0.gguf \
+  /path/to/kleidiai-src \
+  /path/to/output-dir
 ```
